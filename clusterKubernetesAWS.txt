@@ -1,0 +1,179 @@
+# **GUIA COMPLETO E ATUALIZADO: KUBERNETES 1.30 NA AWS (MASTER + 2 WORKERS)**
+
+também disponivel em https://www.notion.so/Criando-seu-primeiro-Cluster-Kubernetes-AWS-EC2-2a284cd0c31b800d8fcec2581eca9968?source=copy_link
+
+**Ubuntu 24.04 LTS | containerd | Calico | 100% Funcional | Testado em 05/11/2025**
+
+---
+
+## **PASSO 0 – CRIAR SECURITY GROUP (k8s-security apenas um nome) NO CONSOLE AWS**
+
+> Acesse: https://console.aws.amazon.com/vpc/ → Security → Security groups → Create security group
+> 
+
+| Campo | Valor |
+| --- | --- |
+| **Name** | k8s-security |
+| **Description** | Kubernetes cluster – master + workers |
+| **VPC** | Padrão |
+
+### **Inbound Rules (ENTRADA)**
+
+| Type | Protocol | Port | Source | Description |
+| --- | --- | --- | --- | --- |
+| SSH | TCP | 22 | **My IP** | Seu  PC |
+| Custom TCP | TCP | 6443 | **k8s-security** (Group ID) | API Server |
+| Custom TCP | TCP | 10250 | **k8s-security** | Kubelet |
+| Custom TCP | TCP | 2379-2380 | **k8s-security** | etcd |
+| Custom TCP | TCP | 30000-32767 | **0.0.0.0/0** | NodePort (teste) |
+
+### **Outbound Rules (SAÍDA)**
+
+| Type | Protocol | Port | Destination |
+| --- | --- | --- | --- |
+| All traffic | All | All | **0.0.0.0/0** |
+
+> SALVE → Anote o Group ID
+> 
+
+## **PASSO 1 Criando a instancia do Master– PRÉ-REQUISITOS Acesso ao Free Tier da Amazon - EC2**
+
+1-) crie a instancia do Master, crie uma chave de acesso .pem e teste o acesso via SSH a ela
+
+| Item | Valor |  |
+| --- | --- | --- |
+| **AMI** | Ubuntu Server 24.04 LTS |  |
+| **Tipo** | t2.medium |  |
+| **Disco** | 16 GB gp3 |  |
+| **Security Group** | k8s-security  | Não esqueça de adicionar todos os Nodes no grupo de segurança senão não funciona. |
+| **Key pair** | k8s-key.pem |  |
+| **Public IP** | Habilitado |  |
+
+## **PASSO 2 – Configurando o MASTER (k8s-master)**
+
+> SSH: ssh -i k8s-key.pem ubuntu@<IP-PÚBLICO-MASTER>
+> 
+
+# 1) Atualizar + hostname
+
+sudo apt update && sudo apt upgrade -y
+sudo hostnamectl set-hostname k8s-master
+
+# 2) Desativar swap
+
+sudo swapoff -a
+sudo sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab
+
+# 3) Módulos kernel
+
+cat <<EOF | sudo tee /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+sudo modprobe overlay
+sudo modprobe br_netfilter
+
+# 4) IP forwarding
+
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sudo sysctl --system
+
+# 5) Instalar containerd (UBUNTU 24.04 – MÉTODO OFICIAL)
+
+sudo apt install -y curl gnupg lsb-release
+
+#LIMPAR TENTATIVAS ANTERIORES
+
+sudo rm -f /etc/apt/keyrings/docker.* /etc/apt/sources.list.d/docker.list
+
+#CRIAR DIRETÓRIO SEGURO
+
+sudo install -m 0755 -d /etc/apt/keyrings
+
+#BAIXAR CHAVE .ASC
+
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+
+#PERMISSÃO DE LEITURA
+
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+#REPOSITÓRIO
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+#INSTALAR
+
+sudo apt update
+sudo apt install -y [containerd.io](http://containerd.io/)
+
+#CONFIGURAR SYSTEMD CGROUP
+
+sudo mkdir -p /etc/containerd
+containerd config default | sudo tee /etc/containerd/config.toml > /dev/null
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+sudo systemctl restart containerd && sudo systemctl enable containerd
+
+# 6) Instalar kubeadm, kubelet, kubectl
+
+curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
+sudo apt update
+sudo apt install -y kubelet kubeadm kubectl
+sudo apt-mark hold kubelet kubeadm kubectl
+
+# 7) IP Privado (ens5)
+
+ip -br a | grep ens5 | awk '{print $3}' | cut -d/ -f1
+
+#Ex: 172.31.41.12 → USE NO init no prox comando
+
+# 8) kubeadm init
+
+sudo kubeadm init \
+--pod-network-cidr=10.10.0.0/16 \
+--apiserver-advertise-address=172.31.41.12 \  ←- substitua seu ip aqui
+--cri-socket unix:///var/run/containerd/containerd.sock
+
+Quando o cluster terminar de iniciar ele te dara o comando do JOIN para utilizar nos workers, é algo parecido com isso aqui:
+
+kubeadm join 172.31.41.12:6443 --token ykwz4o.orui8aq9hhpydzfi --discovery-token-ca-cert-hash sha256:bc55810bea2269d8ff7f7835d6f3bf5be357b1c525ea21a6185eeabd533d2956
+
+Apenas anote ele e prossiga
+
+# 9) Configurar kubectl
+
+mkdir -p $HOME/.kube
+sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+# 10) Instalar Calico
+
+Sua principal função no Kubernetes é dupla: fornecer a **conectividade de rede** entre os Pods e aplicar **políticas de segurança de rede**.
+
+kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.1/manifests/tigera-operator.yaml
+curl -O https://raw.githubusercontent.com/projectcalico/calico/v3.28.1/manifests/custom-resources.yaml
+sed -i 's|192.168.0.0/16|10.10.0.0/16|g' custom-resources.yaml
+kubectl create -f custom-resources.yaml
+
+# 11) Validar o Master
+
+Se tudo até aqui deu certo seu cluster está de pé e pronto pra receber os workers, 
+
+valide com os comandos 
+kubectl get nodes -o wide
+kubectl get pods --all-namespaces
+
+
+
+# PASSO 3 – WORKERS (k8s-node1 e k8s-node2) (Passos do 1 ao6)  COMANDOS IDÊNTICOS DO MASTER
+
+# PASSO 7 JUNTAR AO CLUSTER
+
+COLE O COMANDO DO MASTER  ANOTADO ANTERIORMENTE  OU RODE O COMANDO kubeadm token create --print-join-command PARA CRIAR A SAÍDA ABAIXO QUE DEVE SER EXECUTADA NO NODE1 E NODE 2
+
+sudo kubeadm join 172.31.41.12:6443 --token ykwz4o.orui8aq9hhpydzfi --discovery-token-ca-cert-hash sha256:bc55810bea2269d8ff7f7835d6f3bf5be357b1c525ea21a6185eeabd533d2956
